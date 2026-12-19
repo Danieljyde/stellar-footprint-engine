@@ -141,7 +141,9 @@ export async function simulate(
 
   const xdrCheck = validateXdrInput(xdr);
   if (!xdrCheck.valid) {
-    return next(new AppError(xdrCheck.error!, HTTP_STATUS.BAD_REQUEST));
+    return next(
+      new AppError(xdrCheck.error!, HTTP_STATUS.BAD_REQUEST, xdrCheck.code),
+    );
   }
 
   const xdrValue = xdr!;
@@ -561,7 +563,9 @@ export async function restore(
 
   const xdrCheck = validateXdrInput(xdr);
   if (!xdrCheck.valid) {
-    return next(new AppError(xdrCheck.error!, HTTP_STATUS.BAD_REQUEST));
+    return next(
+      new AppError(xdrCheck.error!, HTTP_STATUS.BAD_REQUEST, xdrCheck.code),
+    );
   }
 
   if (
@@ -729,7 +733,11 @@ export async function estimateFeeController(
     const check = validateXdrInput(xdr);
     if (!check.valid)
       return next(
-        new AppError(check.error ?? "Invalid XDR", HTTP_STATUS.BAD_REQUEST),
+        new AppError(
+          check.error ?? "Invalid XDR",
+          HTTP_STATUS.BAD_REQUEST,
+          check.code,
+        ),
       );
     if (maintenance) {
       try {
@@ -787,11 +795,6 @@ export function decode(req: Request, res: Response, next: NextFunction): void {
     type?: string;
   };
 
-  const xdrCheck = validateXdrInput(xdr);
-  if (!xdrCheck.valid) {
-    return next(new AppError(xdrCheck.error!, HTTP_STATUS.BAD_REQUEST));
-  }
-
   const validTypes: XdrType[] = [
     "transaction",
     "operation",
@@ -804,6 +807,17 @@ export function decode(req: Request, res: Response, next: NextFunction): void {
         `Invalid type. Supported types: ${validTypes.join(", ")}`,
         HTTP_STATUS.BAD_REQUEST,
       ),
+    );
+  }
+
+  // Only transaction XDR must have a non-v0 envelope type. Other types
+  // (ledger_key, operation, auth_entry) legitimately start with 0x00000000.
+  const xdrCheck = validateXdrInput(xdr, {
+    checkEnvelopeVersion: type === "transaction",
+  });
+  if (!xdrCheck.valid) {
+    return next(
+      new AppError(xdrCheck.error!, HTTP_STATUS.BAD_REQUEST, xdrCheck.code),
     );
   }
 
@@ -901,7 +915,9 @@ export function simulateDryRun(
 
   const xdrCheck = validateXdrInput(xdr);
   if (!xdrCheck.valid) {
-    return next(new AppError(xdrCheck.error!, HTTP_STATUS.BAD_REQUEST));
+    return next(
+      new AppError(xdrCheck.error!, HTTP_STATUS.BAD_REQUEST, xdrCheck.code),
+    );
   }
 
   const net = (network as Network) || DEFAULT_NETWORK;
@@ -1007,4 +1023,392 @@ export function getSimulationJob(
     data: job,
   };
   res.status(HTTP_STATUS.OK).json(response);
+}
+
+// ---------------------------------------------------------------------------
+// #283 — POST /decode/batch: validate every item with validateXdrInput
+// ---------------------------------------------------------------------------
+
+export async function decodeBatch(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  const { items } = req.body as {
+    items?: { xdr: string; type?: string }[];
+  };
+
+  if (!Array.isArray(items) || items.length === 0) {
+    return next(
+      new AppError(
+        "Missing required field: items (must be a non-empty array)",
+        HTTP_STATUS.BAD_REQUEST,
+      ),
+    );
+  }
+
+  const validTypes: XdrType[] = [
+    "transaction",
+    "operation",
+    "ledger_key",
+    "auth_entry",
+  ];
+
+  const results = items.map(({ xdr, type = "transaction" }, index) => {
+    if (!validTypes.includes(type as XdrType)) {
+      return {
+        index,
+        success: false,
+        error: `Invalid type. Supported types: ${validTypes.join(", ")}`,
+        code: ErrorCode.INVALID_XDR_TYPE,
+      };
+    }
+
+    // Per-item XDR validation — skip envelope version check for non-tx types
+    const xdrCheck = validateXdrInput(xdr, {
+      checkEnvelopeVersion: type === "transaction",
+    });
+    if (!xdrCheck.valid) {
+      return {
+        index,
+        success: false,
+        error: xdrCheck.error,
+        code: xdrCheck.code,
+      };
+    }
+
+    const decoded = decodeXdr(xdr, type as XdrType);
+    if (!decoded.success) {
+      return {
+        index,
+        success: false,
+        error: decoded.error ?? "Failed to decode XDR",
+        code: ErrorCode.INVALID_XDR,
+      };
+    }
+
+    return { index, ...decoded };
+  });
+
+  res.status(HTTP_STATUS.OK).json({ results });
+}
+
+// ---------------------------------------------------------------------------
+// #282 — POST /simulate/batch/dag: dependent-batch simulation with DAG ordering
+// ---------------------------------------------------------------------------
+
+export interface DependentTransaction {
+  id: string;
+  xdr: string;
+  dependsOn?: string[];
+}
+
+interface DagNode {
+  tx: DependentTransaction;
+  deps: string[];
+}
+
+function topologicalSort(
+  transactions: DependentTransaction[],
+): { order: string[] } | { error: string } {
+  const nodeMap = new Map<string, DagNode>();
+  for (const tx of transactions) {
+    nodeMap.set(tx.id, { tx, deps: tx.dependsOn ?? [] });
+  }
+
+  const visited = new Set<string>();
+  const inStack = new Set<string>();
+  const order: string[] = [];
+
+  function dfs(id: string): boolean {
+    if (inStack.has(id)) return false; // cycle detected
+    if (visited.has(id)) return true;
+
+    inStack.add(id);
+    const node = nodeMap.get(id);
+    if (node) {
+      for (const dep of node.deps) {
+        if (!dfs(dep)) return false;
+      }
+    }
+    inStack.delete(id);
+    visited.add(id);
+    order.push(id);
+    return true;
+  }
+
+  for (const id of nodeMap.keys()) {
+    if (!dfs(id)) {
+      return { error: "Circular dependency detected in transaction DAG" };
+    }
+  }
+
+  return { order };
+}
+
+export async function simulateDependentBatchController(
+  req: Request,
+  res: Response,
+  next: NextFunction,
+): Promise<void> {
+  const { transactions, network } = req.body as {
+    transactions?: DependentTransaction[];
+    network?: string;
+  };
+
+  if (!Array.isArray(transactions) || transactions.length === 0) {
+    return next(
+      new AppError(
+        "Missing required field: transactions (must be a non-empty array)",
+        HTTP_STATUS.BAD_REQUEST,
+      ),
+    );
+  }
+
+  if (transactions.length > BATCH_MAX_SIZE) {
+    return next(
+      new AppError(
+        `Batch size exceeds maximum of ${BATCH_MAX_SIZE} transactions`,
+        HTTP_STATUS.BAD_REQUEST,
+        ErrorCode.BATCH_SIZE_EXCEEDED,
+      ),
+    );
+  }
+
+  if (
+    network &&
+    network !== NETWORKS.MAINNET &&
+    network !== NETWORKS.TESTNET &&
+    network !== NETWORKS.FUTURENET
+  ) {
+    return next(
+      new AppError(ERROR_MESSAGES.INVALID_NETWORK, HTTP_STATUS.BAD_REQUEST),
+    );
+  }
+
+  // Validate each transaction entry
+  for (let i = 0; i < transactions.length; i++) {
+    const tx = transactions[i];
+    if (!tx.id || typeof tx.id !== "string") {
+      return next(
+        new AppError(
+          `Transaction at index ${i} is missing a valid id`,
+          HTTP_STATUS.BAD_REQUEST,
+        ),
+      );
+    }
+    const xdrCheck = validateXdrInput(tx.xdr);
+    if (!xdrCheck.valid) {
+      return next(
+        new AppError(
+          `Transaction ${tx.id}: ${xdrCheck.error!}`,
+          HTTP_STATUS.BAD_REQUEST,
+          xdrCheck.code,
+        ),
+      );
+    }
+  }
+
+  // Resolve execution order via topological sort
+  const sortResult = topologicalSort(transactions);
+  if ("error" in sortResult) {
+    return next(new AppError(sortResult.error, HTTP_STATUS.BAD_REQUEST));
+  }
+
+  const net = (network as Network) || DEFAULT_NETWORK;
+  const abortSignal: AbortSignal | undefined = res.locals.abortSignal as
+    AbortSignal | undefined;
+  const txMap = new Map(transactions.map((t) => [t.id, t]));
+
+  const results: Record<
+    string,
+    { success: boolean; error?: string; [key: string]: unknown }
+  > = {};
+
+  for (const id of sortResult.order) {
+    if (abortSignal?.aborted) break;
+
+    const tx = txMap.get(id)!;
+
+    // Skip if any dependency failed
+    const failedDep = (tx.dependsOn ?? []).find(
+      (dep) => results[dep] && !results[dep].success,
+    );
+    if (failedDep) {
+      results[id] = {
+        success: false,
+        error: `Skipped: dependency '${failedDep}' failed`,
+      };
+      metrics.recordSimulation(net, false);
+      continue;
+    }
+
+    try {
+      const result = await simulateTransaction(
+        tx.xdr,
+        net,
+        abortSignal,
+        undefined,
+      );
+      results[id] = result;
+      metrics.recordSimulation(net, result.success);
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : ERROR_MESSAGES.UNEXPECTED_ERROR;
+      results[id] = { success: false, error: message };
+      metrics.recordSimulation(net, false);
+    }
+  }
+
+  res.status(HTTP_STATUS.OK).json({
+    success: true,
+    data: {
+      results,
+      executionTrace: sortResult.order,
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// #281 — GET /simulate/batch/stream: SSE streaming batch simulation
+// ---------------------------------------------------------------------------
+
+export async function simulateBatchStream(
+  req: Request,
+  res: Response,
+): Promise<void> {
+  // Parse comma-separated xdrs query parameter
+  const rawXdrs = req.query.xdrs;
+  const xdrs: string[] =
+    typeof rawXdrs === "string"
+      ? rawXdrs
+          .split(",")
+          .map((x) => x.trim())
+          .filter(Boolean)
+      : [];
+
+  const networkParam = (req.query.network as string) || DEFAULT_NETWORK;
+
+  // Validate batch size limit
+  if (xdrs.length === 0) {
+    res.status(HTTP_STATUS.BAD_REQUEST).json({
+      success: false,
+      error: "Missing required query parameter: xdrs",
+      code: ErrorCode.MISSING_XDR,
+    });
+    return;
+  }
+
+  if (xdrs.length > BATCH_MAX_SIZE) {
+    res.status(HTTP_STATUS.BAD_REQUEST).json({
+      success: false,
+      error: `Batch size exceeds maximum of ${BATCH_MAX_SIZE} transactions`,
+      code: ErrorCode.BATCH_SIZE_EXCEEDED,
+    });
+    return;
+  }
+
+  if (
+    networkParam !== NETWORKS.MAINNET &&
+    networkParam !== NETWORKS.TESTNET &&
+    networkParam !== NETWORKS.FUTURENET
+  ) {
+    res.status(HTTP_STATUS.BAD_REQUEST).json({
+      success: false,
+      error: ERROR_MESSAGES.INVALID_NETWORK,
+      code: ErrorCode.INVALID_NETWORK,
+    });
+    return;
+  }
+
+  // Validate every XDR before opening the stream
+  for (let i = 0; i < xdrs.length; i++) {
+    const check = validateXdrInput(xdrs[i]);
+    if (!check.valid) {
+      res.status(HTTP_STATUS.BAD_REQUEST).json({
+        success: false,
+        error: `Transaction at index ${i}: ${check.error}`,
+        code: check.code,
+      });
+      return;
+    }
+  }
+
+  const net = networkParam as Network;
+
+  // SSE setup — exempt from the global 30 s timeout by not using
+  // res.locals.abortSignal; instead we create our own controller tied to
+  // client disconnect only.
+  const controller = new AbortController();
+
+  res.setHeader("Content-Type", "text/event-stream");
+  res.setHeader("Cache-Control", "no-cache");
+  res.setHeader("Connection", "keep-alive");
+  res.setHeader("X-Accel-Buffering", "no");
+  res.flushHeaders();
+
+  const pingInterval = setInterval(() => {
+    if (!res.writableEnded) {
+      res.write(": ping\n\n");
+    }
+  }, 15_000);
+
+  const cleanup = (): void => {
+    clearInterval(pingInterval);
+    controller.abort();
+  };
+
+  req.on("close", cleanup);
+
+  let index = 0;
+  for (const xdr of xdrs) {
+    // Stop processing immediately when the client has disconnected
+    if (res.writableEnded || req.destroyed || controller.signal.aborted) {
+      break;
+    }
+
+    metrics.incrementActiveSimulations();
+    const start = Date.now();
+    try {
+      metrics.recordXdrBytes(Buffer.from(xdr, "base64").length);
+    } catch {
+      // metrics must never block the stream
+    }
+
+    try {
+      const result = await simulateTransaction(
+        xdr,
+        net,
+        controller.signal,
+        undefined,
+      );
+      const duration = (Date.now() - start) / 1000;
+      metrics.recordSimulation(net, result.success);
+      metrics.recordSimulationDuration(net, duration);
+
+      if (!res.writableEnded) {
+        res.write(`data: ${JSON.stringify({ index, ...result })}\n\n`);
+      }
+    } catch (err) {
+      const message =
+        err instanceof Error ? err.message : ERROR_MESSAGES.UNEXPECTED_ERROR;
+      metrics.recordSimulation(net, false);
+      if (!res.writableEnded) {
+        res.write(
+          `data: ${JSON.stringify({ index, success: false, error: message })}\n\n`,
+        );
+      }
+    } finally {
+      metrics.decrementActiveSimulations();
+    }
+
+    index++;
+  }
+
+  if (!res.writableEnded) {
+    res.write("data: [DONE]\n\n");
+    res.end();
+  }
+
+  cleanup();
 }

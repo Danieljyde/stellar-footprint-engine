@@ -25,16 +25,11 @@ Thumbs.db
 .cursor/
 .code/
 
-# Test artifacts
+# Test snapshots / artifacts
 apps/contracts/*/test_snapshots/
-**/__snapshots__/
-*.snap
 proptest-regressions/
 **/__snapshots__/
-*.snap
-
-# Jest snapshots
-__snapshots__/
+**/*.snap
 *.snap
 
 # JS / Node
@@ -46,10 +41,7 @@ build/
 .cache/
 *.tsbuildinfo
 
-# Test snapshots
-src/**/*.snap
-**/*.snap
-
+# Lock files (pnpm-lock.yaml is the canonical lock; npm's lock is generated)
 package-lock.json
 
 # Logs
@@ -57,6 +49,7 @@ package-lock.json
 npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
+pnpm-debug.log*
 
 # Env
 .env
@@ -71,3 +64,11 @@ yarn-error.log*
 nginx/certs/*.pem
 nginx/certs/*.crt
 nginx/certs/*.key
+
+# Local PR / planning drafts (not part of the codebase)
+PR_DESCRIPTION.md
+PR_MESSAGES.md
+PR_SUMMARY.md
+PLAN.md
+GRAFANA_DASHBOARD_COMPLETE.md
+IMPLEMENTATION_INDEX.md

@@ -87,6 +87,8 @@ export enum ErrorCode {
   CIRCUIT_OPEN = "CIRCUIT_OPEN",
   JOB_NOT_FOUND = "JOB_NOT_FOUND",
   UNAUTHORIZED = "UNAUTHORIZED",
+  UNSUPPORTED_ENVELOPE_TYPE = "UNSUPPORTED_ENVELOPE_TYPE",
+  XDR_DEPTH_EXCEEDED = "XDR_DEPTH_EXCEEDED",
 }
 
 export const ERROR_MESSAGES = {
@@ -154,6 +156,12 @@ export function getErrorCodeByMessage(
   }
   if (message.startsWith("Failed to decode XDR")) {
     return ErrorCode.INVALID_XDR;
+  }
+  if (message.startsWith("Unsupported envelope type")) {
+    return ErrorCode.UNSUPPORTED_ENVELOPE_TYPE;
+  }
+  if (message.includes("Batch size exceeds maximum")) {
+    return ErrorCode.BATCH_SIZE_EXCEEDED;
   }
   if (message.startsWith("Transaction simulation failed:")) {
     return ErrorCode.RPC_SIMULATION_ERROR;
