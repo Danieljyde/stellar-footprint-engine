@@ -5,6 +5,10 @@
 *.swp
 *.swo
 *.orig
+*.suo
+*.ntvs*
+*.njsproj
+*.sln
 
 # OS
 .DS_Store
@@ -28,20 +32,17 @@ Thumbs.db
 # Test snapshots / artifacts
 apps/contracts/*/test_snapshots/
 proptest-regressions/
-**/__snapshots__/
-**/*.snap
-*.snap
 
 # JS / Node
 node_modules/
 coverage/
+.nyc_output/
 dist/
 build/
 .next/
 .cache/
 *.tsbuildinfo
 
-# Lock files (pnpm-lock.yaml is the canonical lock; npm's lock is generated)
 package-lock.json
 
 # Logs
@@ -55,6 +56,8 @@ pnpm-debug.log*
 .env
 .env.*
 !.env.example
+.env.local
+.env.*.local
 
 # Misc
 *.bak
@@ -65,7 +68,7 @@ nginx/certs/*.pem
 nginx/certs/*.crt
 nginx/certs/*.key
 
-# Local PR / planning drafts (not part of the codebase)
+# Misc PR/planning docs at root (don't track these)
 PR_DESCRIPTION.md
 PR_MESSAGES.md
 PR_SUMMARY.md
