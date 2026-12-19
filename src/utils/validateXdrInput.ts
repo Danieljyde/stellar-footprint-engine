@@ -9,16 +9,7 @@ export interface XdrValidationResult {
 const STRICT_BASE64_RE =
   /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 const MAX_XDR_BYTES = 100 * 1024;
-// Base64 overhead: every 3 raw bytes become 4 base64 chars, plus up to 2
-// padding chars. The safe upper bound on the encoded string length is:
-//   ceil(MAX_XDR_BYTES * 4 / 3) + 4   (rounded up to the next multiple of 4)
 const MAX_BASE64_LENGTH = Math.ceil((MAX_XDR_BYTES * 4) / 3) + 4;
-
-export function validateXdrInput(
-  xdr: unknown,
-  options: ValidateXdrOptions = {},
-): XdrValidationResult {
-  const { checkEnvelopeVersion = true } = options;
 
 /** Maximum allowed recursion depth when decoding nested ScVal / LedgerKey structures. */
 export const MAX_XDR_DEPTH = 32;
@@ -75,14 +66,19 @@ export function enforceXdrLimits(
   value: unknown,
   guard: XdrGuard = new XdrGuard(),
   depth = 0,
+  seen: WeakSet<object> = new WeakSet(),
 ): number {
   guard.enter(depth);
   if (value !== null && typeof value === "object") {
+    if (seen.has(value)) {
+      return guard.nodeCount;
+    }
+    seen.add(value);
     const children = Array.isArray(value)
       ? value
       : Object.values(value as Record<string, unknown>);
     for (const child of children) {
-      enforceXdrLimits(child, guard, depth + 1);
+      enforceXdrLimits(child, guard, depth + 1, seen);
     }
   }
   return guard.nodeCount;
@@ -93,39 +89,39 @@ export function enforceXdrLimits(
  * envelope type as a big-endian int32.  TransactionEnvelopeV0 has type 0x00
  * while the modern envelopeTypeTx has type 0x02.
  *
- * We detect v0 by decoding the first three base64 characters (18 bits) which
- * give us enough to read the leading uint32 discriminant.
- *
  * Layout (big-endian int32):
  *   envelopeTypeTxV0  = 0  → first 4 bytes 00 00 00 00
  *   envelopeTypeTx    = 2  → first 4 bytes 00 00 00 02
  *
  * We only need to check for type == 0 to identify a v0 envelope.
  */
-function isV0Envelope(xdr: string): boolean {
-  try {
-    const bytes = Buffer.from(xdr, "base64");
-    if (bytes.length < 4) return false;
-    const envelopeType = bytes.readInt32BE(0);
-    return envelopeType === 0; // envelopeTypeTxV0
-  } catch {
-    return false;
-  }
+function isV0Envelope(bytes: Buffer): boolean {
+  if (bytes.length < 4) return false;
+  const envelopeType = bytes.readInt32BE(0);
+  return envelopeType === 0; // envelopeTypeTxV0
 }
 
 export function validateXdrInput(xdr: unknown): XdrValidationResult {
   if (!xdr || typeof xdr !== "string") {
     return {
       valid: false,
-      error: "Missing required field: xdr",
       code: ErrorCode.MISSING_XDR,
+      error: "Missing required field: xdr",
     };
   }
-  if (xdr.length > MAX_XDR_BYTES) {
-    return { valid: false, error: "XDR too large: maximum 100kb" };
+  if (xdr.length > MAX_BASE64_LENGTH) {
+    return {
+      valid: false,
+      code: ErrorCode.PAYLOAD_TOO_LARGE,
+      error: "XDR too large: maximum 100kb",
+    };
   }
   if (!STRICT_BASE64_RE.test(xdr)) {
-    return { valid: false, error: "Invalid XDR: must be valid base64" };
+    return {
+      valid: false,
+      code: ErrorCode.INVALID_XDR,
+      error: "Invalid XDR: must be valid base64",
+    };
   }
 
   // Inspect the decoded byte length before any parsing/decoding occurs.
@@ -133,14 +129,22 @@ export function validateXdrInput(xdr: unknown): XdrValidationResult {
   try {
     decodedBytes = Buffer.from(xdr, "base64");
   } catch {
-    return { valid: false, error: "Invalid XDR: must be valid base64" };
+    return {
+      valid: false,
+      code: ErrorCode.INVALID_XDR,
+      error: "Invalid XDR: must be valid base64",
+    };
   }
   if (decodedBytes.length > MAX_XDR_BYTES) {
-    return { valid: false, error: "XDR too large: maximum 100kb" };
+    return {
+      valid: false,
+      code: ErrorCode.PAYLOAD_TOO_LARGE,
+      error: "XDR too large: maximum 100kb",
+    };
   }
 
   // Reject legacy v0 envelopes with a clear, actionable message.
-  if (isV0Envelope(xdr)) {
+  if (isV0Envelope(decodedBytes)) {
     return {
       valid: false,
       code: ErrorCode.UNSUPPORTED_ENVELOPE_TYPE,

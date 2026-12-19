@@ -2,7 +2,12 @@ import { Request, Response, NextFunction } from "express";
 
 import { ErrorCode } from "../constants";
 
-const TIMEOUT_MS = parseInt(process.env.SIMULATE_TIMEOUT_MS ?? "30000", 10);
+const DEFAULT_TIMEOUT_MS = 30000;
+const parsedTimeout = Number(process.env.SIMULATE_TIMEOUT_MS);
+export const TIMEOUT_MS =
+  Number.isFinite(parsedTimeout) && parsedTimeout > 0
+    ? parsedTimeout
+    : DEFAULT_TIMEOUT_MS;
 
 // SSE (streaming) routes must not be subject to the global request timeout
 // because they legitimately run longer than SIMULATE_TIMEOUT_MS. Any route
@@ -34,7 +39,12 @@ export function timeoutMiddleware(
     }
   }, TIMEOUT_MS);
 
-  req.on("close", () => controller.abort());
   res.on("finish", () => clearTimeout(timer));
+  res.on("close", () => {
+    clearTimeout(timer);
+    if (!res.writableEnded) {
+      controller.abort();
+    }
+  });
   next();
 }
